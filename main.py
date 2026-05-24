@@ -19,7 +19,7 @@ import time
 import logging
 from dotenv import load_dotenv
 
-load_dotenv()  # DEBE ir antes de cualquier import de src
+load_dotenv()
 
 from src.utils.logger import PipelineLogger
 from src.utils.GoogleAutenticator  import autenticar_drive

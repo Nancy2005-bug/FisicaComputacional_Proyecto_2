@@ -124,27 +124,73 @@ class ValidadorPipeline:
                 self._registrar("no_nulls", f"BRONZE.{col}", n == 0,
                                 f"{n} nulos" if n else "sin nulos")
 
-        # Silver: columnas ya normalizadas
+        # Silver — tabla de HECHOS: solo columnas que realmente existen aquí
+        # fecha/lat/lon ya NO están en este parquet — viven en las dims
         if Path(self.silver).exists():
-            for col in ["fecha", "lat", "lon", "temp_c", "rh_pct", "rain_mm"]:
+            for col in ["pk_silver", "id_ubicacion", "id_fecha",
+                        "temp_c", "rh_pct", "rain_mm", "rad_mj_m2", "evap_pot_mm"]:
                 n = self._q(con,
                     f"SELECT COUNT(*) FROM read_parquet('{self.silver}') WHERE {col} IS NULL")
-                self._registrar("no_nulls", f"SILVER.{col}", n == 0,
+                self._registrar("no_nulls", f"SILVER_HECHOS.{col}", n == 0,
+                                f"{n} nulos" if n else "sin nulos")
+
+        # Silver — dim_ubicacion: lat/lon no pueden ser NULL
+        dim_ubic = "data/silver/dim_ubicacion.parquet"
+        if Path(dim_ubic).exists():
+            for col in ["id_ubicacion", "lat", "lon"]:
+                n = self._q(con,
+                    f"SELECT COUNT(*) FROM read_parquet('{dim_ubic}') WHERE {col} IS NULL")
+                self._registrar("no_nulls", f"SILVER_DIM_UBIC.{col}", n == 0,
+                                f"{n} nulos" if n else "sin nulos")
+
+        # Silver — dim_fecha: fecha no puede ser NULL
+        dim_fecha = "data/silver/dim_fecha.parquet"
+        if Path(dim_fecha).exists():
+            for col in ["id_fecha", "fecha", "anio", "mes"]:
+                n = self._q(con,
+                    f"SELECT COUNT(*) FROM read_parquet('{dim_fecha}') WHERE {col} IS NULL")
+                self._registrar("no_nulls", f"SILVER_DIM_FECHA.{col}", n == 0,
                                 f"{n} nulos" if n else "sin nulos")
 
     # ── 4. CONSISTENCIA Bronze → Silver ───────────────────────────
     def check_row_consistency(self, con, tolerancia_pct=1.0):
         if not Path(self.bronze).exists() or not Path(self.silver).exists():
             return
+
         n_b = self._q(con, f"SELECT COUNT(*) FROM read_parquet('{self.bronze}')")
         n_s = self._q(con, f"SELECT COUNT(*) FROM read_parquet('{self.silver}')")
         if n_b == 0:
             self._registrar("row_consistency", "BRONZE→SILVER", False, "Bronze vacío")
             return
         perdida = abs(n_b - n_s) / n_b * 100
-        self._registrar("row_consistency", "BRONZE→SILVER", perdida <= tolerancia_pct,
-                        f"Bronze={n_b:,} | Silver={n_s:,} | pérdida={perdida:.2f}%",
+        self._registrar("row_consistency", "BRONZE→SILVER_HECHOS",
+                        perdida <= tolerancia_pct,
+                        f"Bronze={n_b:,} | Hechos={n_s:,} | pérdida={perdida:.2f}%",
                         critico=False)
+
+        # Integridad referencial: todo id_ubicacion en hechos debe existir en dim
+        dim_ubic  = "data/silver/dim_ubicacion.parquet"
+        dim_fecha = "data/silver/dim_fecha.parquet"
+
+        if Path(dim_ubic).exists():
+            huerfanos = self._q(con, f"""
+                SELECT COUNT(*) FROM read_parquet('{self.silver}') h
+                LEFT JOIN read_parquet('{dim_ubic}') u ON h.id_ubicacion = u.id_ubicacion
+                WHERE u.id_ubicacion IS NULL
+            """)
+            self._registrar("integridad_ref", "SILVER.id_ubicacion",
+                            huerfanos == 0,
+                            f"{huerfanos} huérfanos" if huerfanos else "FK íntegra")
+
+        if Path(dim_fecha).exists():
+            huerfanos = self._q(con, f"""
+                SELECT COUNT(*) FROM read_parquet('{self.silver}') h
+                LEFT JOIN read_parquet('{dim_fecha}') f ON h.id_fecha = f.id_fecha
+                WHERE f.id_fecha IS NULL
+            """)
+            self._registrar("integridad_ref", "SILVER.id_fecha",
+                            huerfanos == 0,
+                            f"{huerfanos} huérfanos" if huerfanos else "FK íntegra")
 
     # ── 5. RANGOS FÍSICOS ─────────────────────────────────────────
     def check_rangos_fisicos(self, con):

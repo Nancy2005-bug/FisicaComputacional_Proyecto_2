@@ -20,19 +20,61 @@ Este contrato define las especificaciones técnicas para el dataset consolidado 
 2. Precipitación/Evaporación: Vienen en metros (m). Deben multiplicarse por 1,000 para obtener mm.
 3. Temperatura: Viene en Kelvin (K). Restar 273.15 para Celsius.
 
-## 2. ESQUEMA DE DATOS (SCHEMA)
+## 2. CAPA SILVER — Modelo dimensional (Many-to-Many)
 
-| Columna            | Tipo Dato | Unidad      | Restricción          | Descripción                                      |
-|--------------------|-----------|-------------|----------------------|--------------------------------------------------|
-| fecha              | DATE      | ISO 8601    | NOT NULL             | Fecha de la observación (YYYY-MM-DD).            |
-| lon                | DOUBLE    | Grados Dec. | -79.0 a -66.8        | Longitud (WGS84).                                |
-| lat                | DOUBLE    | Grados Dec. | -4.3 a 12.5          | Latitud (WGS84).                                 |
-| temp_c             | DOUBLE    | Celsius     | -10.0 a 45.0         | Temperatura media a 2 metros.                    |
-| dew_c              | DOUBLE    | Celsius     | < temp_c             | Punto de rocío a 2 metros.                       |
-| humedad_relativa   | DOUBLE    | %           | 0.0 a 100.0          | Calculada via fórmula de Magnus.                 |
-| lluvia_mm          | DOUBLE    | mm/día      | >= 0.0               | Precipitación total acumulada diaria.            |
-| rad_mj_m2          | DOUBLE    | MJ/m²       | >= 0.0               | Radiación solar de onda corta descendente.       |
-| evap_pot_mm        | DOUBLE    | mm/día      | >= 0.0               | Evaporación potencial diaria.                    |
+Silver adopta un esquema de tres tablas. La relación Ubicaciones ↔ Fechas
+es many-to-many mediada por la tabla de hechos.
+
+    dim_ubicacion ──< silver_staging (hechos) >── dim_fecha
+         (1)                  (M:N)                   (1)
+
+### 2.1 dim_ubicacion.parquet
+
+| Columna      | Tipo   | Descripción                             |
+|--------------|--------|-----------------------------------------|
+| id_ubicacion | BIGINT | PK surrogada (ROW_NUMBER por lat/lon)   |
+| lat          | DOUBLE | Latitud redondeada a 6 decimales        |
+| lon          | DOUBLE | Longitud redondeada a 6 decimales       |
+
+### 2.2 dim_fecha.parquet
+
+| Columna  | Tipo    | Descripción                          |
+|----------|---------|--------------------------------------|
+| id_fecha | BIGINT  | PK surrogada (ROW_NUMBER por fecha)  |
+| fecha    | DATE    | Fecha ISO 8601                       |
+| anio     | INTEGER | Año extraído de fecha                |
+| mes      | INTEGER | Mes (1–12)                           |
+
+### 2.3 clima_cafe_silver.parquet — tabla de hechos (puente M:N)
+
+| Columna      | Tipo      | Descripción                                  |
+|--------------|-----------|----------------------------------------------|
+| bronze_id    | BIGINT    | FK → Bronze.row_id                           |
+| id_ubicacion | BIGINT    | FK → dim_ubicacion.id_ubicacion              |
+| id_fecha     | BIGINT    | FK → dim_fecha.id_fecha                      |
+| pk_silver    | VARCHAR   | PK compuesta: id_fecha\|id_ubicacion         |
+| temp_c       | DOUBLE    | Temperatura (°C). Rango válido: [−10, 45]    |
+| rh_pct       | DOUBLE    | Humedad relativa (%). Rango válido: [0, 100] |
+| rain_mm      | DOUBLE    | Precipitación (mm/día). ≥ 0                  |
+| rad_mj_m2    | DOUBLE    | Radiación solar (MJ/m²). ≥ 0                 |
+| evap_pot_mm  | DOUBLE    | Evapotranspiración potencial (mm/día). ≥ 0   |
+| processed_at | TIMESTAMP | Timestamp de procesamiento Silver            |
+
+### 2.4 Calidad Silver (SLA)
+
+- PKs únicas: pk_silver no admite duplicados (validado pre-escritura).
+- Pérdida máxima: ≤ 2 % de filas Bronze (rollback automático si se supera).
+- Transacción: escritura en bloque COMMIT/ROLLBACK — disco intacto ante fallos.
+
+### 2.5 Interfaz hacia Gold
+
+Gold reconstruye lat/lon/fecha mediante JOIN antes de cualquier agregación:
+
+    v_silver_analitico = hechos
+        JOIN dim_ubicacion ON id_ubicacion
+        JOIN dim_fecha     ON id_fecha
+
+Esta vista es la única fuente de datos para toda la capa Gold.
 
 ## 3. CALIDAD DE DATOS (SLA)
 
